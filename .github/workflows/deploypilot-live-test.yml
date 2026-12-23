@@ -1,0 +1,148 @@
+name: DeployPilot live test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploypilot-live-test
+  cancel-in-progress: false
+
+jobs:
+  deploy-and-verify:
+    name: Deploy test app and verify live HTTP response
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      DEPLOYPILOT_API_URL: ${{ secrets.DEPLOYPILOT_API_URL }}
+      DEPLOYPILOT_ADMIN_API_KEY: ${{ secrets.DEPLOYPILOT_ADMIN_API_KEY }}
+      TEST_PROJECT_NAME: DeployPilot live test
+      TEST_REPOSITORY_URL: https://github.com/${{ github.repository }}
+    steps:
+      - name: Validate required secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$DEPLOYPILOT_API_URL" || -z "$DEPLOYPILOT_ADMIN_API_KEY" ]]; then
+            echo "::error::Add DEPLOYPILOT_API_URL and DEPLOYPILOT_ADMIN_API_KEY in repository Actions secrets."
+            exit 1
+          fi
+          if [[ "$DEPLOYPILOT_API_URL" != https://* ]]; then
+            echo "::error::DEPLOYPILOT_API_URL must use HTTPS."
+            exit 1
+          fi
+          echo "::add-mask::$DEPLOYPILOT_ADMIN_API_KEY"
+          echo "Control Plane URL is configured."
+
+      - name: Create or find test project
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+          api="${DEPLOYPILOT_API_URL%/}"
+          headers=(-H "Authorization: Bearer $DEPLOYPILOT_ADMIN_API_KEY" -H "Content-Type: application/json")
+
+          projects="$(curl --silent --show-error --fail-with-body --retry 3 --retry-delay 2 "${api}/api/v1/projects" "${headers[@]}")"
+          project_id="$(jq -r --arg name "$TEST_PROJECT_NAME" '.data[]? | select(.name == $name) | .id' <<<"$projects" | head -n 1)"
+
+          if [[ -z "$project_id" ]]; then
+            payload="$(jq -n --arg name "$TEST_PROJECT_NAME" --arg repo "$TEST_REPOSITORY_URL" --arg branch "$GITHUB_REF_NAME" '{name:$name, repository_url:$repo, default_branch:$branch}')"
+            created="$(curl --silent --show-error --fail-with-body --retry 3 --retry-delay 2 -X POST "${api}/api/v1/projects" "${headers[@]}" --data "$payload")"
+            project_id="$(jq -r '.data.id // empty' <<<"$created")"
+          fi
+
+          if [[ -z "$project_id" ]]; then
+            echo "::error::Could not create or find the DeployPilot test project."
+            exit 1
+          fi
+
+          echo "project_id=$project_id" >> "$GITHUB_OUTPUT"
+          echo "Test project is ready."
+
+      - name: Queue deployment for this exact commit
+        id: deployment
+        shell: bash
+        env:
+          PROJECT_ID: ${{ steps.project.outputs.project_id }}
+        run: |
+          set -euo pipefail
+          api="${DEPLOYPILOT_API_URL%/}"
+          payload="$(jq -n --arg sha "$GITHUB_SHA" --arg branch "$GITHUB_REF_NAME" '{commit_sha:$sha, branch:$branch}')"
+          code="$(curl --silent --show-error -o /tmp/deploypilot-queue.json -w '%{http_code}' -X POST "${api}/api/v1/projects/${PROJECT_ID}/deployments" -H "Authorization: Bearer $DEPLOYPILOT_ADMIN_API_KEY" -H "Content-Type: application/json" --data "$payload")"
+
+          if [[ "$code" != "201" ]]; then
+            echo "::error::Control Plane rejected the deployment request (HTTP $code)."
+            jq -r '.error.message // "No API error message returned."' /tmp/deploypilot-queue.json || true
+            exit 1
+          fi
+
+          deployment_id="$(jq -r '.data.id // empty' /tmp/deploypilot-queue.json)"
+          if [[ -z "$deployment_id" ]]; then
+            echo "::error::Deployment response did not contain an ID."
+            exit 1
+          fi
+          echo "deployment_id=$deployment_id" >> "$GITHUB_OUTPUT"
+          echo "Deployment queued: $deployment_id"
+
+      - name: Wait for a healthy deployment
+        id: wait
+        shell: bash
+        env:
+          DEPLOYMENT_ID: ${{ steps.deployment.outputs.deployment_id }}
+        run: |
+          set -euo pipefail
+          api="${DEPLOYPILOT_API_URL%/}"
+          deadline=$((SECONDS + 1800))
+          last_status="unknown"
+
+          while (( SECONDS < deadline )); do
+            body="$(curl --silent --show-error --fail-with-body "${api}/api/v1/deployments/${DEPLOYMENT_ID}" -H "Authorization: Bearer $DEPLOYPILOT_ADMIN_API_KEY")"
+            status="$(jq -r '.data.status // "unknown"' <<<"$body")"
+            public_url="$(jq -r '.data.public_url // empty' <<<"$body")"
+            error_message="$(jq -r '.data.error // empty' <<<"$body")"
+
+            if [[ "$status" != "$last_status" ]]; then
+              echo "Deployment status: $status"
+              last_status="$status"
+            fi
+
+            if [[ "$status" == "healthy" ]]; then
+              if [[ -z "$public_url" ]]; then
+                echo "::error::Deployment is healthy but did not return a public URL."
+                exit 1
+              fi
+              echo "public_url=$public_url" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            if [[ "$status" == "failed" ]]; then
+              echo "::error::Deployment failed: ${error_message:-no error detail returned}"
+              exit 1
+            fi
+
+            sleep 10
+          done
+
+          echo "::error::Timed out waiting for a healthy deployment after 30 minutes."
+          exit 1
+
+      - name: Verify the deployed application over HTTP
+        shell: bash
+        env:
+          PUBLIC_URL: ${{ steps.wait.outputs.public_url }}
+        run: |
+          set -euo pipefail
+          response="$(curl --silent --show-error --fail --retry 8 --retry-delay 5 --retry-connrefused "${PUBLIC_URL%/}/health")"
+          status="$(jq -r '.status // empty' <<<"$response")"
+          service="$(jq -r '.service // empty' <<<"$response")"
+
+          if [[ "$status" != "ok" || "$service" != "deploypilot-test" ]]; then
+            echo "::error::The deployed application's health endpoint returned an unexpected response."
+            exit 1
+          fi
+
+          echo "Live HTTP check passed."
+          echo "Application URL: $PUBLIC_URL"
+          echo "Deployment ID: ${{ steps.deployment.outputs.deployment_id }}"
