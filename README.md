@@ -49,6 +49,26 @@ No long-lived infrastructure, domain, SSH key, or repository secret is required 
 
 Run it with **Actions → DeployPilot ephemeral end-to-end → Run workflow → main**. A green run means the deployment lifecycle passed on an ephemeral Linux/Docker environment; it does not prove a persistent public VPS installation.
 
+### Optional: test the real DeployPilot GitHub App without a VPS
+
+The same ephemeral workflow can exercise the `deploypilotv22` App and short-lived installation-token checkout path:
+
+1. Open **Settings → Secrets and variables → Actions** in this repository.
+2. Add `DEPLOYPILOT_GITHUB_APP_ID` using the numeric App ID from the GitHub App's General settings.
+3. Add `DEPLOYPILOT_GITHUB_APP_PRIVATE_KEY_BASE64` with the Base64-encoded contents of the App's RSA private key PEM. Keep this value in GitHub Secrets; never commit it or paste it into chat.
+4. Install the DeployPilot GitHub App on `selimstone/deploypilot-test`. It needs **Contents: Read-only** (Metadata read is the standard baseline permission).
+5. Run **Actions → DeployPilot ephemeral end-to-end → Run workflow → main**.
+
+When both App secrets are set, the workflow imports the test repository through the App installation. The Agent then requests a short-lived installation token for its leased deployment task and uses it for Git checkout. When both secrets are absent, the workflow falls back to public-repository mode. Supplying only one secret is a configuration error.
+
+Create the Base64 value locally in PowerShell without showing or sending the PEM contents:
+
+```powershell
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("$env:USERPROFILE\Downloads\deploypilotv22.pem"))
+```
+
+The private key is never written to the repository. GitHub Actions masks the secret in logs; the Control Plane uses it only in memory to sign short-lived App JWTs.
+
 ## Persistent live deployment test (requires hosted Control Plane and Agent)
 
 The separate **DeployPilot live test** workflow targets a persistent installation. After a Control Plane and an online Agent are available, configure these repository Actions secrets:
