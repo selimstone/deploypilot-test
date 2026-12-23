@@ -61,6 +61,20 @@ jobs:
           echo "project_id=$project_id" >> "$GITHUB_OUTPUT"
           echo "Test project is ready."
 
+      - name: Configure a fixed host port for the WSL Quick Tunnel
+        shell: bash
+        env:
+          PROJECT_ID: ${{ steps.project.outputs.project_id }}
+        run: |
+          set -euo pipefail
+          api="${DEPLOYPILOT_API_URL%/}"
+          payload='{"container_port":3000,"host_port":18080,"health_check_path":"/"}'
+          curl --silent --show-error --fail-with-body -X PATCH "${api}/api/v1/projects/${PROJECT_ID}" \
+            -H "Authorization: Bearer $DEPLOYPILOT_ADMIN_API_KEY" \
+            -H "Content-Type: application/json" \
+            --data "$payload"
+          echo "Test project is pinned to host port 18080 for the local HTTPS tunnel."
+
       - name: Queue deployment for this exact commit
         id: deployment
         shell: bash
