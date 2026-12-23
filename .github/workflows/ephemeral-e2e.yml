@@ -35,6 +35,9 @@ jobs:
       TEST_REPOSITORY_URL: https://github.com/selimstone/deploypilot-test
       TEST_BRANCH: main
       TEST_COMMIT_SHA: ${{ github.sha }}
+      GITHUB_APP_ID: ${{ secrets.DEPLOYPILOT_GITHUB_APP_ID }}
+      GITHUB_APP_PRIVATE_KEY_BASE64: ${{ secrets.DEPLOYPILOT_GITHUB_APP_PRIVATE_KEY_BASE64 }}
+      GITHUB_APP_SLUG: deploypilotv22
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -45,6 +48,13 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
+          if [[ -n "$GITHUB_APP_ID" || -n "$GITHUB_APP_PRIVATE_KEY_BASE64" ]]; then
+            if [[ -z "$GITHUB_APP_ID" || -z "$GITHUB_APP_PRIVATE_KEY_BASE64" ]]; then
+              echo "::error::Both DEPLOYPILOT_GITHUB_APP_ID and DEPLOYPILOT_GITHUB_APP_PRIVATE_KEY_BASE64 secrets are required together."
+              exit 1
+            fi
+            echo "::add-mask::$GITHUB_APP_PRIVATE_KEY_BASE64"
+          fi
           git clone --depth=1 https://github.com/selimstone/deploypilot.git "$RUNNER_TEMP/deploypilot-src"
           cd "$RUNNER_TEMP/deploypilot-src"
           go build -trimpath -o "$RUNNER_TEMP/control-plane" ./cmd/control-plane
@@ -87,10 +97,40 @@ jobs:
           done
           test "$online" = 1
 
-          project="$(curl -fsS -X POST "$CONTROL_PLANE_URL/api/v1/projects" \
-            -H "Authorization: Bearer $ADMIN_API_KEY" -H "Content-Type: application/json" \
-            --data "$(jq -n --arg repo "$TEST_REPOSITORY_URL" '{name:"DeployPilot ephemeral E2E",repository_url:$repo,default_branch:"main"}')")"
-          project_id="$(jq -r '.data.id' <<<"$project")"
+          if [[ -n "$GITHUB_APP_ID" ]]; then
+            installations="$(curl -fsS "$CONTROL_PLANE_URL/api/v1/github/installations" \
+              -H "Authorization: Bearer $ADMIN_API_KEY")"
+            installation_id=""
+            while IFS= read -r candidate; do
+              [[ -z "$candidate" ]] && continue
+              repositories="$(curl -fsS "$CONTROL_PLANE_URL/api/v1/github/installations/$candidate/repositories" \
+                -H "Authorization: Bearer $ADMIN_API_KEY")"
+              if jq -e --arg repo "selimstone/deploypilot-test" '.repositories[] | select(.full_name == $repo)' <<<"$repositories" >/dev/null; then
+                installation_id="$candidate"
+                break
+              fi
+            done < <(jq -r '.installations[].id' <<<"$installations")
+
+            if [[ -z "$installation_id" ]]; then
+              echo "::error::DeployPilot GitHub App is not installed on selimstone/deploypilot-test. Install it on this repository, then retry."
+              exit 1
+            fi
+
+            project="$(curl -fsS -X POST "$CONTROL_PLANE_URL/api/v1/github/projects" \
+              -H "Authorization: Bearer $ADMIN_API_KEY" -H "Content-Type: application/json" \
+              --data "$(jq -n --argjson id "$installation_id" '{installation_id:$id,repository_full_name:"selimstone/deploypilot-test",default_branch:"main",container_port:3000,host_port:0,health_check_path:"/health"}')")"
+            echo "Project imported through GitHub App installation $installation_id."
+          else
+            project="$(curl -fsS -X POST "$CONTROL_PLANE_URL/api/v1/projects" \
+              -H "Authorization: Bearer $ADMIN_API_KEY" -H "Content-Type: application/json" \
+              --data "$(jq -n --arg repo "$TEST_REPOSITORY_URL" '{name:"DeployPilot ephemeral E2E",repository_url:$repo,default_branch:"main",container_port:3000,host_port:0,health_check_path:"/health"}')")"
+            echo "Using public GitHub repository mode; GitHub App secrets are not configured."
+          fi
+          project_id="$(jq -r '.data.id // empty' <<<"$project")"
+          if [[ -z "$project_id" ]]; then
+            echo "::error::Project import/creation did not return an ID."
+            exit 1
+          fi
 
           wait_for_status() {
             local deployment_id="$1" expected="$2" timeout="$3" end body status
