@@ -47,7 +47,7 @@ The workflow verifies:
 
 No long-lived infrastructure, domain, SSH key, or repository secret is required for this temporary CI test. GitHub-hosted runner usage is subject to the repository's GitHub Actions allowance.
 
-Run it with **Actions → DeployPilot ephemeral end-to-end → Run workflow → main**. A green run means the deployment lifecycle passed on an ephemeral Linux/Docker environment; it does not prove a persistent public VPS installation.
+The workflow runs automatically on every push to `main`. You can also run it manually with **Actions → DeployPilot ephemeral end-to-end → Run workflow → main**. A green run means the deployment lifecycle passed on an ephemeral Linux/Docker environment; it does not prove a persistent public VPS installation.
 
 ### Optional: test the real DeployPilot GitHub App without a VPS
 
