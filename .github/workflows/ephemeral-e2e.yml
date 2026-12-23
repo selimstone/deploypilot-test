@@ -93,11 +93,12 @@ jobs:
           project_id="$(jq -r '.data.id' <<<"$project")"
 
           wait_for_status() {
-            local deployment_id="$1" expected="$2" timeout="$3" end=$((SECONDS + timeout)) body status
+            local deployment_id="$1" expected="$2" timeout="$3" end body status
+            end=$((SECONDS + timeout))
             while (( SECONDS < end )); do
               body="$(curl -fsS "$CONTROL_PLANE_URL/api/v1/deployments/$deployment_id" -H "Authorization: Bearer $ADMIN_API_KEY")"
               status="$(jq -r '.data.status' <<<"$body")"
-              echo "Deployment $deployment_id: $status"
+              echo "Deployment $deployment_id: $status" >&2
               if [[ "$status" == "$expected" ]]; then
                 jq -r '.data.public_url' <<<"$body"
                 return 0
