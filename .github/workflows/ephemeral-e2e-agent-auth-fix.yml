@@ -1,0 +1,186 @@
+name: DeployPilot agent-auth-fix end-to-end
+on:
+  push:
+    branches: [test/agent-auth-fix-e2e]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: deploypilot-ephemeral-e2e
+  cancel-in-progress: false
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: deploypilot
+          POSTGRES_USER: deploypilot
+          POSTGRES_PASSWORD: deploypilot_ci_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U deploypilot -d deploypilot"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 15
+    env:
+      PORT: "18080"
+      DATABASE_URL: postgres://deploypilot:deploypilot_ci_password@127.0.0.1:5432/deploypilot?sslmode=disable
+      ADMIN_API_KEY: ephemeral-ci-admin-key-with-at-least-32-characters
+      AGENT_REGISTRATION_SECRET: ephemeral-ci-agent-registration-secret-unique
+      CONTROL_PLANE_URL: http://127.0.0.1:18080
+      TEST_REPOSITORY_URL: https://github.com/selimstone/deploypilot-test
+      TEST_BRANCH: main
+      TEST_COMMIT_SHA: ${{ github.sha }}
+      GITHUB_APP_ID: ${{ secrets.DEPLOYPILOT_GITHUB_APP_ID }}
+      GITHUB_APP_PRIVATE_KEY_BASE64: ${{ secrets.DEPLOYPILOT_GITHUB_APP_PRIVATE_KEY_BASE64 }}
+      GITHUB_APP_SLUG: deploypilotv22
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache: false
+      - name: Build and run complete deployment lifecycle
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if [[ -n "$GITHUB_APP_ID" || -n "$GITHUB_APP_PRIVATE_KEY_BASE64" ]]; then
+            if [[ -z "$GITHUB_APP_ID" || -z "$GITHUB_APP_PRIVATE_KEY_BASE64" ]]; then
+              echo "::error::Both DEPLOYPILOT_GITHUB_APP_ID and DEPLOYPILOT_GITHUB_APP_PRIVATE_KEY_BASE64 secrets are required together."
+              exit 1
+            fi
+            echo "::add-mask::$GITHUB_APP_PRIVATE_KEY_BASE64"
+          fi
+          git clone --depth=1 --branch fix/agent-registration-auth https://github.com/selimstone/deploypilot.git "$RUNNER_TEMP/deploypilot-src"
+          cd "$RUNNER_TEMP/deploypilot-src"
+          go build -trimpath -o "$RUNNER_TEMP/control-plane" ./cmd/control-plane
+          go build -trimpath -o "$RUNNER_TEMP/deploypilot-agent" ./cmd/agent
+
+          "$RUNNER_TEMP/control-plane" > "$RUNNER_TEMP/control-plane.log" 2>&1 &
+          CONTROL_PID=$!
+          cleanup() {
+            kill "${AGENT_PID:-}" "$CONTROL_PID" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          for i in $(seq 1 40); do
+            if curl -fsS "$CONTROL_PLANE_URL/readyz" >/dev/null; then break; fi
+            sleep 2
+          done
+          curl -fsS "$CONTROL_PLANE_URL/readyz" | jq -e '.status == "ready"'
+
+          registration="$(curl -fsS -X POST "$CONTROL_PLANE_URL/api/v1/agents/register" \
+            -H "X-Registration-Secret: $AGENT_REGISTRATION_SECRET" \
+            -H "Content-Type: application/json" \
+            --data '{"name":"github-actions-agent","hostname":"github-actions"}')"
+          token="$(jq -r '.token' <<<"$registration")"
+          agent_id="$(jq -r '.id' <<<"$registration")"
+          test -n "$token"
+          echo "::add-mask::$token"
+
+          CONTROL_PLANE_URL="$CONTROL_PLANE_URL" AGENT_TOKEN="$token" \
+            AGENT_PUBLIC_HOST=127.0.0.1 AGENT_POLL_INTERVAL=1s \
+            AGENT_WORK_DIR="$RUNNER_TEMP/agent-work" \
+            "$RUNNER_TEMP/deploypilot-agent" > "$RUNNER_TEMP/agent.log" 2>&1 &
+          AGENT_PID=$!
+
+          online=0
+          for i in $(seq 1 30); do
+            agents="$(curl -fsS "$CONTROL_PLANE_URL/api/v1/agents" \
+              -H "Authorization: Bearer $ADMIN_API_KEY")"
+            if jq -e --arg id "$agent_id" '.agents[] | select(.id == $id and .last_seen_at != null)' <<<"$agents" >/dev/null; then online=1; break; fi
+            sleep 2
+          done
+          test "$online" = 1
+
+          if [[ -n "$GITHUB_APP_ID" ]]; then
+            installations="$(curl -fsS "$CONTROL_PLANE_URL/api/v1/github/installations" \
+              -H "Authorization: Bearer $ADMIN_API_KEY")"
+            installation_id=""
+            while IFS= read -r candidate; do
+              [[ -z "$candidate" ]] && continue
+              repositories="$(curl -fsS "$CONTROL_PLANE_URL/api/v1/github/installations/$candidate/repositories" \
+                -H "Authorization: Bearer $ADMIN_API_KEY")"
+              if jq -e --arg repo "selimstone/deploypilot-test" '.repositories[] | select(.full_name == $repo)' <<<"$repositories" >/dev/null; then
+                installation_id="$candidate"
+                break
+              fi
+            done < <(jq -r '.installations[].id' <<<"$installations")
+
+            if [[ -z "$installation_id" ]]; then
+              echo "::error::DeployPilot GitHub App is not installed on selimstone/deploypilot-test. Install it on this repository, then retry."
+              exit 1
+            fi
+
+            project="$(curl -fsS -X POST "$CONTROL_PLANE_URL/api/v1/github/projects" \
+              -H "Authorization: Bearer $ADMIN_API_KEY" -H "Content-Type: application/json" \
+              --data "$(jq -n --argjson id "$installation_id" '{installation_id:$id,repository_full_name:"selimstone/deploypilot-test",default_branch:"main",container_port:3000,host_port:0,health_check_path:"/health"}')")"
+            echo "Project imported through GitHub App installation $installation_id."
+          else
+            project="$(curl -fsS -X POST "$CONTROL_PLANE_URL/api/v1/projects" \
+              -H "Authorization: Bearer $ADMIN_API_KEY" -H "Content-Type: application/json" \
+              --data "$(jq -n --arg repo "$TEST_REPOSITORY_URL" '{name:"DeployPilot ephemeral E2E",repository_url:$repo,default_branch:"main",container_port:3000,host_port:0,health_check_path:"/health"}')")"
+            echo "Using public GitHub repository mode; GitHub App secrets are not configured."
+          fi
+          project_id="$(jq -r '.data.id // empty' <<<"$project")"
+          if [[ -z "$project_id" ]]; then
+            echo "::error::Project import/creation did not return an ID."
+            exit 1
+          fi
+
+          wait_for_status() {
+            local deployment_id="$1" expected="$2" timeout="$3" end body status
+            end=$((SECONDS + timeout))
+            while (( SECONDS < end )); do
+              body="$(curl -fsS "$CONTROL_PLANE_URL/api/v1/deployments/$deployment_id" -H "Authorization: Bearer $ADMIN_API_KEY")"
+              status="$(jq -r '.data.status' <<<"$body")"
+              echo "Deployment $deployment_id: $status" >&2
+              if [[ "$status" == "$expected" ]]; then
+                jq -r '.data.public_url' <<<"$body"
+                return 0
+              fi
+              if [[ "$status" == "failed" ]]; then
+                jq -r '.data.error // "Deployment failed"' <<<"$body"
+                return 1
+              fi
+              sleep 5
+            done
+            echo "Timed out waiting for $expected"
+            return 1
+          }
+
+          queue_deploy() {
+            curl -fsS -X POST "$CONTROL_PLANE_URL/api/v1/projects/$project_id/deployments" \
+              -H "Authorization: Bearer $ADMIN_API_KEY" -H "Content-Type: application/json" \
+              --data "$(jq -n --arg sha "$TEST_COMMIT_SHA" '{commit_sha:$sha,branch:"main"}')"
+          }
+
+          first="$(queue_deploy)"
+          first_id="$(jq -r '.data.id' <<<"$first")"
+          first_url="$(wait_for_status "$first_id" healthy 1200)"
+          curl -fsS --retry 8 --retry-delay 3 --retry-connrefused "${first_url%/}/health" | jq -e '.status == "ok" and .service == "deploypilot-test"'
+
+          second="$(queue_deploy)"
+          second_id="$(jq -r '.data.id' <<<"$second")"
+          wait_for_status "$second_id" healthy 1200 >/dev/null
+
+          rollback="$(curl -fsS -X POST "$CONTROL_PLANE_URL/api/v1/deployments/$second_id/rollback" \
+            -H "Authorization: Bearer $ADMIN_API_KEY" -H "Content-Type: application/json" --data '{}')"
+          rollback_id="$(jq -r '.data.id' <<<"$rollback")"
+          rollback_url="$(wait_for_status "$rollback_id" rolled_back 600)"
+          curl -fsS --retry 8 --retry-delay 3 --retry-connrefused "${rollback_url%/}/health" | jq -e '.status == "ok" and .service == "deploypilot-test"'
+
+          echo "PASS: real Docker build, first deployment, second deployment and rollback all completed."
+      - name: Print diagnostics on failure
+        if: failure()
+        shell: bash
+        run: |
+          echo "=== Control Plane ==="
+          tail -n 200 "$RUNNER_TEMP/control-plane.log" 2>/dev/null || true
+          echo "=== Agent ==="
+          tail -n 300 "$RUNNER_TEMP/agent.log" 2>/dev/null || true
+          docker ps -a || true
