@@ -55,7 +55,7 @@ jobs:
             fi
             echo "::add-mask::$GITHUB_APP_PRIVATE_KEY_BASE64"
           fi
-          git clone --depth=1 --branch fix/agent-registration-auth https://github.com/selimstone/deploypilot.git "$RUNNER_TEMP/deploypilot-src"
+          git clone --depth=1 https://github.com/selimstone/deploypilot.git "$RUNNER_TEMP/deploypilot-src"
           cd "$RUNNER_TEMP/deploypilot-src"
           go build -trimpath -o "$RUNNER_TEMP/control-plane" ./cmd/control-plane
           go build -trimpath -o "$RUNNER_TEMP/deploypilot-agent" ./cmd/agent
@@ -74,6 +74,7 @@ jobs:
           curl -fsS "$CONTROL_PLANE_URL/readyz" | jq -e '.status == "ready"'
 
           registration="$(curl -fsS -X POST "$CONTROL_PLANE_URL/api/v1/agents/register" \
+            -H "Authorization: Bearer $ADMIN_API_KEY" \
             -H "X-Registration-Secret: $AGENT_REGISTRATION_SECRET" \
             -H "Content-Type: application/json" \
             --data '{"name":"github-actions-agent","hostname":"github-actions"}')"
