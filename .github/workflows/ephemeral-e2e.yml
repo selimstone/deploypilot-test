@@ -55,7 +55,7 @@ jobs:
             fi
             echo "::add-mask::$GITHUB_APP_PRIVATE_KEY_BASE64"
           fi
-          git clone --depth=1 https://github.com/selimstone/deploypilot.git "$RUNNER_TEMP/deploypilot-src"
+          git clone --depth=1 --branch fix/agent-registration-auth https://github.com/selimstone/deploypilot.git "$RUNNER_TEMP/deploypilot-src"
           cd "$RUNNER_TEMP/deploypilot-src"
           go build -trimpath -o "$RUNNER_TEMP/control-plane" ./cmd/control-plane
           go build -trimpath -o "$RUNNER_TEMP/deploypilot-agent" ./cmd/agent
