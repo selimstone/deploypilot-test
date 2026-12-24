@@ -91,7 +91,7 @@ jobs:
           online=0
           for i in $(seq 1 30); do
             agents="$(curl -fsS "$CONTROL_PLANE_URL/api/v1/agents" \
-              -H "X-Registration-Secret: $AGENT_REGISTRATION_SECRET")"
+              -H "Authorization: Bearer $ADMIN_API_KEY")"
             if jq -e --arg id "$agent_id" '.agents[] | select(.id == $id and .last_seen_at != null)' <<<"$agents" >/dev/null; then online=1; break; fi
             sleep 2
           done
