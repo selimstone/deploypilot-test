@@ -1,5 +1,7 @@
 import { createServer } from 'node:http'
 
+// Branch-only E2E trigger for DeployPilot Agent authentication fix.
+
 const port = Number.parseInt(process.env.PORT || '3000', 10)
 
 const html = `<!doctype html>
