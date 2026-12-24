@@ -28,7 +28,7 @@ const html = `<!doctype html>
       <p>This application was built from a public GitHub repository, packaged as a Docker image, and started by a DeployPilot VPS Agent.</p>
       <div class="check">✓ Container is responding to HTTP requests.</div>
       <p>Health endpoint: <code>/health</code></p>
-      <footer>DeployPilot live-test fixture · Node.js HTTP server · Port 3000</footer>
+      <footer>DeployPilot live-test fixture · Redeployment verification v2 · Node.js HTTP server · Port 3000</footer>
     </main>
   </body>
 </html>`
