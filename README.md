@@ -77,3 +77,9 @@ The separate **DeployPilot live test** workflow targets a persistent installatio
 - `DEPLOYPILOT_ADMIN_API_KEY`: admin API bearer key.
 
 Then run **Actions → DeployPilot live test → Run workflow → main**. It deploys this repository's exact commit to the persistent worker and checks the deployed `/health` endpoint.
+
+---
+
+## Support
+
+If you find this project useful, consider [supporting my open-source work on GitHub Sponsors](https://github.com/sponsors/selimstone). Your support helps me maintain existing projects, fix bugs, and develop new tools. 💙
